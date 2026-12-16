@@ -9,6 +9,7 @@ from typing import Dict
 from ncpi_fhir_client.fhir_client import FhirClient
 
 from ..exceptions import FhirValidationError
+from ..issues import issues_from_operation_outcome
 from .resource_consumer import ResourceConsumer
 from .utils import scrub_empty
 
@@ -79,11 +80,16 @@ class ValidateAgainstIG(ResourceConsumer):
         response = self.fhir_client.load(resource_type, cleaned_payload, True)
 
         if response["status_code"] >= 300:
+            outcome = response.get("response")
             raise FhirValidationError(
                 f"IG validation of '{template_name}' ({resource_type}) failed "
                 f"[{response['status_code']}] {response['request_url']}\n"
-                f"{format_operation_outcome(response['response'])}",
+                f"{format_operation_outcome(outcome if isinstance(outcome, dict) else {})}",
                 resource_type=resource_type,
+                issues=issues_from_operation_outcome(outcome, resource_type),
+                resource=cleaned_payload,
+                dropped_keys=dropped_keys,
+                source=f"IG validation ({response['status_code']})",
             )
 
         self.observed_resource_types[resource_type] += 1

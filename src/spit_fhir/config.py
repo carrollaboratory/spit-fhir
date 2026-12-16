@@ -38,6 +38,12 @@ class DbConfig:
                 "db.uri is required (or set SPIT_FHIR_DB_URI in the environment)"
             )
 
+        # spit-fhir ships psycopg 3; a bare postgresql:// URI would make
+        # SQLAlchemy look for psycopg2, which needn't be installed.
+        for scheme in ("postgresql://", "postgres://"):
+            if uri.startswith(scheme):
+                uri = "postgresql+psycopg://" + uri[len(scheme) :]
+
         return cls(
             uri=uri,
             table=data.get("table", "fhir_resources"),

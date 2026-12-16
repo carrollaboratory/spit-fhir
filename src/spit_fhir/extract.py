@@ -16,8 +16,9 @@ for an example export.
 import argparse
 import json
 import logging
+import sys
 from importlib.metadata import version
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from car_utils import setup_logging
 from sqlalchemy import create_engine, text
@@ -29,6 +30,12 @@ from .fhir_consumers import (
     ResourceConsumer,
     ResourceSummary,
     ValidateResourceBasic,
+)
+from .report import (
+    FailureReporter,
+    default_console,
+    render_decode_error,
+    render_failure,
 )
 
 
@@ -80,19 +87,54 @@ def coerce_payload(table: str, row_id, resource) -> dict:
         ) from e
 
 
+def process_rows(
+    rows: Iterable[tuple],
+    consumers: list[ResourceConsumer],
+    table: str,
+    on_invalid: Callable[[FhirValidationError], None] | None = None,
+) -> tuple[int, int]:
+    """Feed (id, resource_type, resource) rows through the consumers in order.
+
+    A consumer that rejects a resource raises FhirValidationError; the
+    consumers after it (e.g. the Dewrangle manifest) don't see that resource.
+    With `on_invalid`, the error is handed to it and the run goes on;
+    without, it propagates. Returns (valid, invalid) counts.
+    """
+    valid = invalid = 0
+    for row_id, resource_type, resource in rows:
+        payload = coerce_payload(table, row_id, resource)
+        raw = json.dumps(payload)
+        try:
+            for consumer in consumers:
+                consumer(template_name=resource_type, resource=raw, payload=payload)
+        except FhirValidationError as err:
+            if err.row_id is None:
+                err.row_id = row_id
+            if err.resource is None:
+                err.resource = payload
+            if on_invalid is None:
+                raise
+            on_invalid(err)
+            invalid += 1
+            continue
+        valid += 1
+    return valid, invalid
+
+
 def run_extract(
     config: AppConfig,
     consumers: Iterable[ResourceConsumer],
     schema: str,
     ids: list[str] | None = None,
     resource_types: list[str] | None = None,
+    on_invalid: Callable[[FhirValidationError], None] | None = None,
 ) -> ResourceSummary:
     """Stream the configured table through each consumer in turn.
 
-    Raises FhirValidationError / PayloadDecodeError on the first bad
-    resource -- it's on the caller (the CLI, or an Airflow task) to decide
-    whether that should stop the run, be logged and skipped, or routed to a
-    quarantine path.
+    Without `on_invalid`, raises FhirValidationError on the first bad
+    resource; with it, reports each bad resource there and carries on (bad
+    resources never reach later consumers). PayloadDecodeError always
+    propagates: a row that isn't JSON means the table itself is wrong.
     """
     engine = create_engine(config.db.uri)
     summary = ResourceSummary()
@@ -105,21 +147,28 @@ def run_extract(
             + (f" ids={ids}" if ids else "")
             + (f" resource_types={resource_types}" if resource_types else "")
         )
-        row_count = 0
-        for row_id, resource_type, resource in stream_table(
+        rows = stream_table(
             engine, config.db, schema=schema, ids=ids, resource_types=resource_types
-        ):
-            payload = coerce_payload(table, row_id, resource)
-            raw = json.dumps(payload)
-            for consumer in all_consumers:
-                consumer(template_name=resource_type, resource=raw, payload=payload)
-            row_count += 1
-        logging.info(f"{row_count} resource(s) extracted")
+        )
+        valid, invalid = process_rows(rows, all_consumers, table, on_invalid=on_invalid)
+        logging.info(
+            f"{valid + invalid} resource(s) extracted"
+            + (f", {invalid} invalid" if invalid else "")
+        )
         summary.reset(f"'{table}' complete")
     finally:
         engine.dispose()
 
     return summary
+
+
+def _full_reports(value: str) -> int | None:
+    if value == "all":
+        return None
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be >= 0 or 'all'")
+    return n
 
 
 def run():
@@ -156,6 +205,19 @@ def run():
         help="Path to the dewrangle output .json file",
     )
     parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Stop at the first invalid resource (default: report them all)",
+    )
+    parser.add_argument(
+        "--full-reports",
+        type=_full_reports,
+        default=5,
+        metavar="N",
+        help="Show the first N invalid resources of each type in full, the rest "
+        "as one line each; 'all' for no limit (default: 5)",
+    )
+    parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('spit-fhir')}"
     )
     args = parser.parse_args()
@@ -169,6 +231,9 @@ def run():
     )
     consumers = [ValidateResourceBasic(), dewrangle]
 
+    console = default_console()
+    reporter = FailureReporter(console, full_reports=args.full_reports)
+
     try:
         summary = run_extract(
             config,
@@ -176,15 +241,27 @@ def run():
             ids=args.ids,
             resource_types=args.resource_types,
             schema=args.schema,
+            on_invalid=None if args.fail_fast else reporter,
         )
-    except (FhirValidationError, PayloadDecodeError):
-        logging.exception("Extract run aborted")
-        raise
+    except FhirValidationError as err:
+        console.print(render_failure(err))
+        logging.error("Stopped at the first invalid resource (--fail-fast)")
+        sys.exit(1)
+    except PayloadDecodeError as err:
+        console.print(render_decode_error(err))
+        logging.error("Extract run aborted")
+        sys.exit(1)
     finally:
         dewrangle.close()
 
-    summary.report_totals("All resources extracted")
-
+    summary.report_totals("Valid resources extracted")
+    if reporter.total:
+        reporter.print_summary()
+        logging.error(
+            f"{reporter.total} resource(s) failed validation and were left out "
+            f"of '{dewrangle.filename}'"
+        )
+        sys.exit(1)
 
 if __name__ == "__main__":
     run()
