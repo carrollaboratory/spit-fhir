@@ -79,6 +79,52 @@ uv run spit-fhir example/config.yaml --resource-type Patient Observation
 uv run spit-fhir example/config.yaml --id co-ajdm9fyxxz
 ```
 
+### When resources fail validation
+
+Every resource is validated; the run carries on past invalid ones, reports
+each, and exits with status 1 at the end. Invalid resources are left out of
+the Dewrangle manifest. A report shows:
+
+- each issue at its location (`Consent.provision.purpose[2].coding`), in FHIR
+  terms, with the element's expected type and a hint where one helps (a
+  CodeableConcept where a Coding belongs, the `value[x]` forms an element
+  takes, a near-miss element name, the format of a FHIR `dateTime`, ...);
+- the whole resource as stored, with the lines each issue points at marked
+  `▶` and labelled `◀ 1`, `◀ 2`. The markers read without colour too, so
+  CI logs and piped output keep them.
+
+```
+Consent co-ajdm9fyxxz · 1 issue · basic FHIR (R4B) validation ─────────────
+1 Consent.provision.purpose[2].coding
+  `coding` is not an element of Coding
+  hint: `purpose` is a list of Codings (Coding[0..*]), not CodeableConcepts:
+  put the {system, code, display} objects in it directly, without the
+  {"coding": [...]} wrapper.
+
+  ...
+  42 │       {
+▶ 43 │         "coding": [  ◀ 1
+▶ 44 │           {
+▶ 45 │             "code": "MONDO:0008608",
+  ...
+```
+
+The first 5 failures of each resource type are shown in full and the rest
+as one line each, then a table counts each kind of issue across the run.
+
+| Option | |
+|---|---|
+| `--full-reports N` | show the first N failures per type in full (`all`: every one; `0`: none) |
+| `--fail-fast` | stop at the first invalid resource |
+| `--id <id>` | look at one resource (shown in full) |
+
+Before validation, empty strings are dropped (the report notes which).
+`null` is an error: FHIR JSON forbids it. Watch for `jsonb_build_array(NULL)`
+in dbt, since `jsonb_strip_nulls` doesn't remove nulls inside arrays.
+
+IG validation (`ValidateAgainstIG`) reports through the same issues: the
+location comes from each OperationOutcome issue's FHIRPath `expression`.
+
 `just start-pgsql` brings up the same local Postgres container
 (`dbt-test-pg`) used by `fhir-kfi-dbt-model`, so `example/config.yaml` can
 point at dbt's own output during local development.

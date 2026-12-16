@@ -19,9 +19,34 @@ class FhirValidationError(Exception):
     Consumers raise this instead of exiting the process, so callers (CLI,
     Airflow task, etc.) can decide whether to stop, log-and-continue, or
     quarantine the offending resource.
+
+    Beyond the message it carries what a report needs (see report.py):
+    `issues` (structured, with locations in the resource), the validated
+    `resource` itself, and its ids. `errors` keeps pydantic's raw errors.
     """
 
-    def __init__(self, message: str, resource_type: str = "Unknown", errors=None):
+    def __init__(
+        self,
+        message: str,
+        resource_type: str = "Unknown",
+        errors=None,
+        issues=None,
+        resource: dict | None = None,
+        dropped_keys: list[str] | None = None,
+        source: str | None = None,
+        row_id=None,
+    ):
         super().__init__(message)
         self.resource_type = resource_type
         self.errors = errors or []
+        self.issues = issues or []
+        self.resource = resource
+        self.dropped_keys = dropped_keys or []
+        self.source = source
+        self.row_id = row_id
+
+    @property
+    def resource_id(self):
+        if isinstance(self.resource, dict) and self.resource.get("id"):
+            return self.resource["id"]
+        return self.row_id
